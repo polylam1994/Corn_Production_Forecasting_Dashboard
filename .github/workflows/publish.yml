@@ -1,0 +1,105 @@
+name: Validate data and publish dashboard
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'site/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'requirements*.txt'
+      - '.github/workflows/publish.yml'
+  workflow_dispatch:
+    inputs:
+      refresh:
+        description: Re-download fixed historical sources instead of using validated cache
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: iowa-corn-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m unittest discover -s tests -v
+      - run: node --test tests/model.test.cjs
+      - name: Restore validated historical data
+        if: ${{ !inputs.refresh }}
+        id: history
+        uses: actions/cache/restore@v4
+        with:
+          path: site/data.json
+          key: corn-history-v1-${{ hashFiles('scripts/build_data.py', 'requirements.txt') }}
+      - name: Acquire and validate public datasets
+        if: ${{ steps.history.outputs.cache-hit != 'true' || inputs.refresh }}
+        run: python scripts/build_data.py
+      - name: Revalidate deployment data
+        run: |
+          python - <<'PY'
+          import json
+          from scripts.build_data import validate
+          with open('site/data.json') as f: d=json.load(f)
+          assert d['schema']==1 and d['provenance']['record_count']==len(d['rows'])
+          assert d['provenance']['sources']
+          validate(d['rows'])
+          print('Validated records:', len(d['rows']))
+          with open('site/provenance.json','w') as f: json.dump(d['provenance'],f,indent=2)
+          PY
+      - run: python -m playwright install --with-deps chromium
+      - name: Real-data browser checks
+        run: python tests/browser_smoke.py --screenshot site/dashboard.png
+      - name: Save validated cache
+        if: ${{ steps.history.outputs.cache-hit != 'true' && !inputs.refresh }}
+        uses: actions/cache/save@v4
+        with:
+          path: site/data.json
+          key: corn-history-v1-${{ hashFiles('scripts/build_data.py', 'requirements.txt') }}
+      - name: Record data checksum
+        id: checksum
+        run: echo "sha=$(sha256sum site/data.json | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+    outputs:
+      sha: ${{ steps.checksum.outputs.sha }}
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deploy
+      - name: Verify actual publicly served dataset and application
+        env:
+          PAGE_URL: ${{ steps.deploy.outputs.page_url }}
+          EXPECTED_SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$PAGE_URL" == https://* ]]
+          url="${PAGE_URL%/}"
+          for i in {1..8}; do
+            if curl -fsSL "$url/data.json" -o /tmp/served.json && [[ "$(sha256sum /tmp/served.json | cut -d ' ' -f 1)" == "$EXPECTED_SHA" ]]; then break; fi
+            sleep 10
+          done
+          echo "$EXPECTED_SHA  /tmp/served.json" | sha256sum -c -
+          curl -fsSL "$url/" -o /tmp/page.html
+          grep -q 'Corn phenology' /tmp/page.html
+          for asset in model.js app.js style.css provenance.json dashboard.png; do curl -fsSL "$url/$asset" -o /dev/null; done
+          python -c "import json; d=json.load(open('/tmp/served.json')); assert d['rows']; print('Published area-year records:',len(d['rows']))"
