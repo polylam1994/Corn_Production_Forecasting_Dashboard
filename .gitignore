@@ -1,0 +1,6 @@
+__pycache__/
+.venv/
+site/data.tmp
+node_modules/
+playwright-report/
+test-results/
